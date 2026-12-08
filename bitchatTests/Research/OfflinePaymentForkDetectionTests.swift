@@ -21,7 +21,7 @@ import Testing
 //   - gossip sync every `TransportConfig.syncMessageIntervalSeconds`, plus a
 //     first sync 5 s after a link comes up (`scheduleInitialSyncToPeer`)
 //   - sync responses arrive at TTL 0, so a message learned through sync is
-//     never re-flooded
+//     never re-flooded (`reFloodsSyncedAssertions` models changing that)
 //
 // Assumptions (not taken from the code):
 //   - a spend assertion is relayed and synced like a public broadcast
@@ -196,6 +196,15 @@ private final class ForkSim {
         /// Production behaviour. `false` models exempting spend assertions
         /// from duplicate cancellation, as fragments and voice frames are.
         var cancelsDuplicateRelays = true
+        /// Proposed change: a node that learns an assertion through sync
+        /// floods it onward at `originTTL`, instead of holding it until its
+        /// neighbours sync with it.
+        var reFloodsSyncedAssertions = false
+        /// Keep running after every victim is informed, until every node
+        /// holds every assertion plus `settleMs`, so `deliveries` measures
+        /// the full cost of spreading the fork rather than stopping early.
+        var runsToFullCoverage = false
+        var settleMs = 2_000
         var horizonMs = 2 * 60 * 60 * 1_000
     }
 
@@ -222,6 +231,9 @@ private final class ForkSim {
         /// Whether every victim learned of the fork from a flood, with no
         /// help from gossip sync.
         var victimsInformedByFloodAlone = true
+        /// First moment every node holds every assertion.
+        var fullCoverageMs: Int?
+        /// Per-link transmissions: flood sends plus sync responses.
         var deliveries = 0
     }
 
@@ -243,6 +255,7 @@ private final class ForkSim {
     private var firstIngress: [Int: Int] = [:]
     private var pendingRelays: Set<Int> = []
     private var informedSpends: Set<Int> = []
+    private var coveredPairs = 0
     private var queue = ForkSimQueue<Event>()
     private var now = 0
     private var outcome = Outcome()
@@ -276,9 +289,10 @@ private final class ForkSim {
             }
         }
         while let next = queue.pop(), next.time <= config.horizonMs {
+            if let covered = outcome.fullCoverageMs, next.time > covered + config.settleMs { break }
             now = next.time
             handle(next.event)
-            if outcome.victimsInformedMs != nil { break }
+            if !config.runsToFullCoverage, outcome.victimsInformedMs != nil { break }
         }
         return outcome
     }
@@ -343,8 +357,14 @@ private final class ForkSim {
         }
 
         learn(node: node, assertion: assertion, from: from, viaSync: viaSync)
-        // Sync responses arrive at TTL 0 and are never re-flooded.
-        guard !viaSync else { return }
+        // Sync responses arrive at TTL 0 and are never re-flooded, unless
+        // the proposed change floods them onward as a fresh origin.
+        guard !viaSync else {
+            if config.reFloodsSyncedAssertions {
+                broadcast(from: node, assertion: assertion, ttl: config.originTTL)
+            }
+            return
+        }
 
         let decision = RelayController.decide(
             ttl: ttl,
@@ -366,6 +386,10 @@ private final class ForkSim {
     private func learn(node: Int, assertion: Int, from: Int, viaSync: Bool) {
         known[node].insert(assertion)
         firstIngress[key(node, assertion)] = from
+        coveredPairs += 1
+        if outcome.fullCoverageMs == nil, coveredPairs == known.count * spends.count {
+            outcome.fullCoverageMs = now
+        }
 
         if outcome.firstDetectionMs == nil, known[node].count >= 2 {
             outcome.firstDetectionMs = now
@@ -469,6 +493,28 @@ struct OfflinePaymentForkDetectionTests {
         // request and a response each.
         #expect(informed > floodBound)
         #expect(informed <= floodBound + 8 * (Self.syncIntervalMs + 2 * Self.maxLatencyMs))
+    }
+
+    /// The same 15-hop chain with the proposed change: one sync exchange at
+    /// the point where the two floods stopped, then a fresh TTL-7 flood,
+    /// covers what took eight sync rounds without it.
+    @Test
+    func syncReFloodCarriesAForkBeyondFloodRangeAfterOneSyncExchange() throws {
+        var config = ForkSim.Config()
+        config.reFloodsSyncedAssertions = true
+        let outcome = ForkSim(
+            config: config,
+            topology: .line(16),
+            spends: [.init(victim: 0), .init(victim: 15)],
+            seed: 2
+        ).run()
+
+        let informed = try #require(outcome.victimsInformedMs)
+        let floodBound = 7 * Self.maxLatencyMs + 6 * Self.maxSparseRelayJitterMs
+        // Flood to the middle, one sync exchange, re-flood to the far end.
+        // The re-flooding node sends immediately, so 7 hops carry only 6
+        // relay jitters, the same as an origin flood.
+        #expect(informed <= floodBound + Self.syncIntervalMs + 2 * Self.maxLatencyMs + floodBound)
     }
 
     /// The partition attack: two crowds with no link between them. Nobody
@@ -580,6 +626,114 @@ struct OfflinePaymentForkDetectionTests {
                     + [0.5, 0.9, 0.99].map { Self.seconds(Self.percentile(sorted, $0)) }.joined(separator: " | ")
                     + " | \(Self.seconds(sorted.last ?? 0)) | \(floodOnly * 100 / scenario.trials)% |"
             )
+        }
+        print(lines.joined(separator: "\n"))
+    }
+
+    /// Production sync against re-flooding synced assertions, on identical
+    /// crowds, victims, and seeds per trial. Cost runs every trial until
+    /// every phone holds both assertions, so a faster variant doesn't look
+    /// cheaper just by stopping sooner. Prints a table; asserts only that
+    /// every fork reaches every victim and every phone.
+    @Test
+    func reportSyncReFloodComparison() {
+        struct Environment {
+            let name: String
+            let phones: Int
+            let sideMeters: Double
+            let lossRate: Double
+            var partitioned = false
+            let trials: Int
+        }
+        struct Variant {
+            let name: String
+            let cancelsDuplicateRelays: Bool
+            let reFloodsSyncedAssertions: Bool
+        }
+        let environments = [
+            Environment(name: "40 phones, 120 m", phones: 40, sideMeters: 120, lossRate: 0, trials: 100),
+            Environment(name: "150 phones, 250 m", phones: 150, sideMeters: 250, lossRate: 0, trials: 100),
+            Environment(name: "150 phones, 250 m, 10% loss", phones: 150, sideMeters: 250, lossRate: 0.1, trials: 100),
+            Environment(name: "2 × 40 phones, bridged at 10 min", phones: 40, sideMeters: 120, lossRate: 0, partitioned: true, trials: 50),
+        ]
+        let variants = [
+            Variant(name: "production", cancelsDuplicateRelays: true, reFloodsSyncedAssertions: false),
+            Variant(name: "re-flood synced", cancelsDuplicateRelays: true, reFloodsSyncedAssertions: true),
+            Variant(name: "re-flood + no cancellation", cancelsDuplicateRelays: false, reFloodsSyncedAssertions: true),
+        ]
+        let bridgeAtMs = 10 * 60 * 1_000
+
+        var lines = [
+            "",
+            "Times for the bridged scenario are measured from the moment of bridging.",
+            "| environment | variant | p50 | p90 | p99 | all phones know (p90) | radio sends per phone |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        for environment in environments {
+            let phonesInMesh = environment.partitioned ? 2 * environment.phones : environment.phones
+            for variant in variants {
+                var informed: [Int] = []
+                var coverage: [Int] = []
+                var sends = 0
+                var unfinished = 0
+                for trial in 0..<environment.trials {
+                    // Depends only on the environment and trial, so every
+                    // variant sees the same crowds, victims, and bridge.
+                    let seed = UInt64(trial + 1) &* 0x2000_0003
+                        &+ UInt64(environment.phones)
+                        &+ UInt64(environment.lossRate * 100)
+                        &+ (environment.partitioned ? 7 : 0)
+                    var rng = ForkSimRNG(seed: seed)
+                    let topology: ForkSimTopology
+                    let spends: [ForkSim.Spend]
+                    var links: [ForkSim.LinkChange] = []
+                    var startMs = 0
+                    if environment.partitioned {
+                        let first = ForkSimTopology.crowd(count: environment.phones, sideMeters: environment.sideMeters, rangeMeters: 30, maxDegree: 8, rng: &rng)
+                        let second = ForkSimTopology.crowd(count: environment.phones, sideMeters: environment.sideMeters, rangeMeters: 30, maxDegree: 8, rng: &rng)
+                        topology = .disjoint(first, second)
+                        let n = environment.phones
+                        spends = [
+                            .init(victim: Int.random(in: 0..<n, using: &rng)),
+                            .init(victim: n + Int.random(in: 0..<n, using: &rng)),
+                        ]
+                        links = [.init(
+                            a: Int.random(in: 0..<n, using: &rng),
+                            b: n + Int.random(in: 0..<n, using: &rng),
+                            atMs: bridgeAtMs
+                        )]
+                        startMs = bridgeAtMs
+                    } else {
+                        topology = ForkSimTopology.crowd(count: environment.phones, sideMeters: environment.sideMeters, rangeMeters: 30, maxDegree: 8, rng: &rng)
+                        spends = (0..<environment.phones).shuffled(using: &rng).prefix(2).map { ForkSim.Spend(victim: $0) }
+                    }
+
+                    var config = ForkSim.Config()
+                    config.lossRate = environment.lossRate
+                    config.cancelsDuplicateRelays = variant.cancelsDuplicateRelays
+                    config.reFloodsSyncedAssertions = variant.reFloodsSyncedAssertions
+                    config.runsToFullCoverage = true
+                    let outcome = ForkSim(config: config, topology: topology, spends: spends, linkChanges: links, seed: seed).run()
+
+                    guard let time = outcome.victimsInformedMs, let covered = outcome.fullCoverageMs else {
+                        unfinished += 1
+                        continue
+                    }
+                    informed.append(time - startMs)
+                    coverage.append(covered - startMs)
+                    sends += outcome.deliveries
+                }
+                #expect(unfinished == 0, "\(environment.name), \(variant.name): \(unfinished) trials never reached every phone")
+
+                let sorted = informed.sorted()
+                let perPhone = Double(sends) / Double(max(informed.count, 1) * phonesInMesh)
+                lines.append(
+                    "| \(environment.name) | \(variant.name) | "
+                        + [0.5, 0.9, 0.99].map { Self.seconds(Self.percentile(sorted, $0)) }.joined(separator: " | ")
+                        + " | \(Self.seconds(Self.percentile(coverage.sorted(), 0.9))) | "
+                        + String(format: "%.1f", perPhone) + " |"
+                )
+            }
         }
         print(lines.joined(separator: "\n"))
     }
