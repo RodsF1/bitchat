@@ -500,6 +500,13 @@ private final class ForkSim {
 
 // MARK: - Tests
 
+/// The report tests run hundreds of simulated meshes each, a few minutes of
+/// CPU in total, so they stay out of routine runs. Opt in with
+/// `BITCHAT_RESEARCH_REPORTS=1` (for example,
+/// `BITCHAT_RESEARCH_REPORTS=1 swift test --filter OfflinePayment`). The
+/// structural tests above them are fast and always run.
+private let researchReportsEnabled = ProcessInfo.processInfo.environment["BITCHAT_RESEARCH_REPORTS"] != nil
+
 @Suite("Offline payment fork detection (research sketch)")
 struct OfflinePaymentForkDetectionTests {
     private static let maxLatencyMs = ForkSim.Config().linkLatencyMs.upperBound
@@ -606,7 +613,7 @@ struct OfflinePaymentForkDetectionTests {
     /// randomized crowds. Run it and read the table in the test log; the only
     /// assertion is that sync eventually catches every fork in a connected
     /// mesh, even with packet loss.
-    @Test
+    @Test(.enabled(if: researchReportsEnabled, "Set BITCHAT_RESEARCH_REPORTS=1 to run"))
     func reportDetectionLatency() {
         struct Scenario {
             let name: String
@@ -687,7 +694,7 @@ struct OfflinePaymentForkDetectionTests {
     /// every phone holds both assertions, so a faster variant doesn't look
     /// cheaper just by stopping sooner. Prints a table; asserts only that
     /// every fork reaches every victim and every phone.
-    @Test
+    @Test(.enabled(if: researchReportsEnabled, "Set BITCHAT_RESEARCH_REPORTS=1 to run"))
     func reportSyncReFloodComparison() {
         struct Environment {
             let name: String
@@ -937,7 +944,10 @@ private struct ForkSimStats {
     }
 }
 
-@Suite("Offline payment design-note claims (research sketch)")
+@Suite(
+    "Offline payment design-note claims (research sketch)",
+    .enabled(if: researchReportsEnabled, "Set BITCHAT_RESEARCH_REPORTS=1 to run")
+)
 struct OfflinePaymentClaimStressTests {
     private static let noteEnvironments = [
         ForkSimEnvironment(name: "40 phones, 120 m", phones: 40, sideMeters: 120),

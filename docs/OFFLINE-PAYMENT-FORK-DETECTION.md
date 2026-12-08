@@ -18,6 +18,16 @@ small message each payment would gossip:
 Every number below is checked by a test that asserts it, with margin for
 run-to-run variation. The test names are given next to each claim.
 
+The structural and cryptographic tests run with the normal test suite. The
+report tests simulate hundreds of meshes each (a few minutes of CPU), so they
+only run when asked:
+
+```sh
+BITCHAT_RESEARCH_REPORTS=1 swift test --filter OfflinePayment
+```
+
+Each report prints its table to the test log.
+
 ## The scheme in one paragraph
 
 Two phones with no internet can't stop a payer from spending the same money
