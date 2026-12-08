@@ -101,6 +101,33 @@ struct NonceReuseKeyExtractionTests {
         #expect(first.prefix(32) != second.prefix(32))
     }
 
+    /// Rules out bugs in the hand-built signer. Fed the nonce BIP-340's
+    /// default signing would derive, it must reproduce libsecp256k1's own
+    /// signature byte for byte, across random keys, auxiliary randomness,
+    /// and message lengths (BIP-340 allows any length).
+    @Test(arguments: [0, 1, 32, 33, 100])
+    func chosenNonceSignerMatchesLibsecp256k1ByteForByte(messageLength: Int) throws {
+        for _ in 0..<16 {
+            let key = try BitSecp256k1.SchnorrPrivateKey()
+            let aux = try Self.randomScalar()
+            let message = (0..<messageLength).map { _ in UInt8.random(in: .min ... .max) }
+
+            let expected = try key.sign(message: message, auxiliaryRand: aux)
+            let nonce = try Self.bip340DefaultNonce(key: key, auxiliaryRand: aux, message: message)
+            let actual = try Self.sign(message, with: key, nonce: nonce)
+
+            #expect(actual == expected)
+        }
+    }
+
+    /// BIP-340's default nonce: t = d ⊕ H_aux(a), k = H_nonce(t ‖ P.x ‖ m) mod n,
+    /// with d the secret negated if needed so that P has an even y.
+    private static func bip340DefaultNonce(key: BitSecp256k1.SchnorrPrivateKey, auxiliaryRand: [UInt8], message: [UInt8]) throws -> [UInt8] {
+        let d = try evenYPoint(of: [UInt8](key.dataRepresentation)).scalar
+        let masked = zip(d, taggedHash("BIP0340/aux", auxiliaryRand)).map { $0 ^ $1 }
+        return reduceModOrder(taggedHash("BIP0340/nonce", masked + [UInt8](key.xonlyPublicKey) + message))
+    }
+
     // MARK: - BIP-340 with a chosen nonce
 
     /// A signed spend-log entry. Hashing it to 32 bytes keeps the message the
